@@ -5,10 +5,10 @@
 **A directory-tree query language.**
 Filter with math, not flags.
 
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey?style=flat-square)]()
-[![Speed](https://img.shields.io/badge/speed-2.4%C3%97_faster_than_tree.com-success?style=flat-square)]()
+[![Speed](https://img.shields.io/badge/speed-up_to_4.7%C3%97_faster_than_tree.com-success?style=flat-square)]()
 
 </div>
 
@@ -33,13 +33,15 @@ twig ... rs $ toml ... +1kb       # (*.rs OR *.toml) AND > 1 KB
 
 Binary lands at `target/release/twig` (`twig.exe` on Windows) — **2.0 MB**, statically linked, no runtime dependencies.
 
+**Prebuilt (Windows):** download `twig.exe` from [Releases](https://github.com/FeroxNotFriday/twig/releases).
+
 **From source (any OS):**
 ```sh
 git clone https://github.com/FeroxNotFriday/twig.git
 cd twig
 cargo build --release
 ```
-Requires Rust 1.85+. Or `cargo install --path . --force`.
+Requires Rust 1.88+. Or `cargo install --path . --force`.
 
 **Windows:**
 ```powershell
@@ -98,7 +100,7 @@ Adjacency means AND. `rs +1kb -1d` reads as `.rs AND > 1 KB AND newer than a day
 | `l` | lines | `+100l` |
 | `c` | UTF-8 chars | `-500c` |
 
-Note: `m` = minutes, `mb` = megabytes, `mo` = months. Longest suffix wins.
+Note: `m` = minutes, `mb` = megabytes, `mo` = months. Longest suffix wins. Size units are decimal (`1 kb` = 1000 b, `1 mb` = 1 000 000 b), matching the sizes printed in the output.
 
 **What you can write**
 
@@ -107,10 +109,10 @@ Note: `m` = minutes, `mb` = megabytes, `mo` = months. Longest suffix wins.
 | `rs` `rs,toml` `.rs` | extension list | file extension |
 | `*.rs` `foo?` | glob | file name or rel path |
 | `/^src\//` *(with slashes)* | regex | file name or rel path |
-| `main.rs` `Cargo` | substring | file name or rel path |
+| `main.rs` `Cargo` `main` | substring / file stem | file name, stem, or rel path |
 | `+10mb` `-1d` `=100l` | quantity | size / mtime / LOC / chars |
 
-Regex **only** with `/.../ ` — `^main` without slashes is a literal substring.
+Regex **only** with `/.../` — `^main` without slashes is a literal substring.
 
 **Directories and filters**
 
@@ -171,13 +173,14 @@ Flags exist for what is not a filter: display, traversal, output.
 | `-t` | show relative mtime (`2h ago`) |
 | `-c` | show `[Nf, Nd]` counters per folder |
 | `-a` | include hidden files (`.git`, `.env`) |
-| `-d N` | max depth |
-| `-n N` | max entries per directory |
+| `-d N`, `--depth N` | max depth (display only; sizes/counters still use the full tree) |
+| `-n N`, `--limit N` | max entries per directory (in text and JSON) |
 | `-D` | directories only |
 | `-x` | stay on one filesystem |
 | `-r` | raw output (no ANSI colors) |
 | `-j` | JSON export (nested) |
-| `--gitignore` | respect `.gitignore` |
+| `--gitignore` | respect `.gitignore` and `.ignore` (also outside git repos) |
+| `-h`, `--help`, `-V`, `--version` | usage help and version info |
 
 ## Speed
 
@@ -236,11 +239,16 @@ Filtering makes `twig` faster, not slower. A query that prunes a subtree at the 
 ## Behaviour notes
 
 - Path first, expression second. `/target/`, `./target/`, `target/` all resolve the same on Windows. On Unix, `/target/` is an absolute path.
+- A path argument that contains a separator but does not exist is an error, not a filter (unless it looks like a filter: starts with `%`/`$`, or contains a glob/regex).
 - `./` and `.\` are stripped — `%./target` = `%target`.
 - `...` is never a path — 3+ dots skipped by path resolution.
-- Hidden excluded by default. `-a` reveals. `.gitignore` opt-in via `--gitignore`.
+- Hidden excluded by default. `-a` reveals. `.ignore` and `.gitignore` are opt-in via `--gitignore` (and work outside git repos).
+- `-D` hides files only at display time: `-z` folder sizes and `-c` counters still include them.
+- `-d` and `-n` only limit what is shown; `-z` and `-c` always aggregate the full tree.
 - Empty dirs are pruned **only if a filter is active** and neither `-D` nor `-d` is set.
-- `-r` strips ANSI only, not UTF-8.
+- `-r` strips ANSI only, not UTF-8. Colors are also disabled when output is not a terminal or `NO_COLOR` is set.
+- `--` stops flag parsing; unknown flags are an error (`-d1`, `-d 1`, `-d=1`, `--depth 1` all work).
+- Exit codes: `0` success, `1` path or I/O error, `2` usage or filter parse/compile error. Filter errors abort without printing a tree.
 - `-j` output is nested — each node has `children: []`, mirrors `TreeNode`.
 - Duplicate flags idempotent — `-a -a`, `-szltc -szltc`, `-d 2 -d 3` (last wins).
 - `$` needs whitespace — `rs $ toml` (correct), `rs$toml` (shell eats it).

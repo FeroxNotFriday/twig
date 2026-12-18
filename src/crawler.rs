@@ -17,56 +17,60 @@ fn effective_size(meta: &std::fs::Metadata) -> u64 {
     meta.len()
 }
 
-pub fn crawl(cfg: &Config, matcher: &Arc<Matcher>) -> Option<TreeNode> {
+fn root_name_of(root_path: &Path) -> String {
+    if let Some(name) = root_path.file_name().and_then(|n| n.to_str()) {
+        return name.to_string();
+    }
+    if let Ok(canon) = std::fs::canonicalize(root_path)
+        && let Some(name) = canon.file_name().and_then(|n| n.to_str())
+    {
+        return name.to_string();
+    }
+    root_path.to_string_lossy().into_owned()
+}
+
+pub fn crawl(cfg: &Config, matcher: &Arc<Matcher>) -> Result<Option<TreeNode>, String> {
     let root_path = &cfg.path;
-    let root_meta = match std::fs::metadata(root_path) {
-        Ok(m) => m,
-        Err(_) => {
-            eprintln!(
-                "\x1b[1;31mtwig error:\x1b[0m path '{}' not found or inaccessible",
-                root_path.display()
-            );
-            return None;
-        }
-    };
+    let root_meta = std::fs::metadata(root_path)
+        .map_err(|_| format!("path '{}' not found or inaccessible", root_path.display()))?;
 
-    let root_name = root_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(".")
-        .to_string();
-
+    let root_name = root_name_of(root_path);
     let now = SystemTime::now();
 
-    let mut root_node = if root_meta.is_dir() {
-        TreeNode::new_dir(root_name, root_path.clone())
-    } else {
+    if !root_meta.is_dir() {
         let size = effective_size(&root_meta);
+        if cfg.dirs_only || !matcher.matches(root_path, Path::new(""), false, size, &root_meta, now)
+        {
+            return Ok(None);
+        }
         let mut f = TreeNode::new_file(root_name, root_path.clone(), size);
         if cfg.show_loc {
             f.line_count = crate::filter::count_file_lines(root_path, size);
         }
         if cfg.show_dates {
-            if let Ok(m) = root_meta.modified() {
-                if let Ok(d) = now.duration_since(m) {
-                    f.modified_ago = Some(format_ago(d));
-                }
-            }
+            f.modified_ago = format_ago(root_meta.modified().ok(), now);
         }
-        return Some(f);
-    };
+        return Ok(Some(f));
+    }
+
+    let mut root_node = TreeNode::new_dir(root_name, root_path.clone());
+    if cfg.show_dates {
+        root_node.modified_ago = format_ago(root_meta.modified().ok(), now);
+    }
 
     let has_filter = !matcher.is_empty();
 
     let mut builder = WalkBuilder::new(root_path);
     builder.hidden(!cfg.show_all);
+    // `.ignore` is controlled by the same opt-in switch as `.gitignore`.
+    builder.ignore(cfg.respect_gitignore);
     builder.git_ignore(cfg.respect_gitignore);
     builder.git_global(cfg.respect_gitignore);
     builder.git_exclude(cfg.respect_gitignore);
     builder.parents(cfg.respect_gitignore);
-
-    if let Some(depth) = cfg.depth {
-        builder.max_depth(Some(depth));
+    if cfg.respect_gitignore {
+        // Apply .gitignore even when the directory is not inside a git repo.
+        builder.require_git(false);
     }
 
     if cfg.same_fs {
@@ -109,10 +113,6 @@ pub fn crawl(cfg: &Config, matcher: &Arc<Matcher>) -> Option<TreeNode> {
             Err(_) => continue,
         };
 
-        if cfg.dirs_only && !meta.is_dir() {
-            continue;
-        }
-
         let rel_path = match path.strip_prefix(root_path) {
             Ok(p) => p,
             Err(_) => continue,
@@ -120,8 +120,8 @@ pub fn crawl(cfg: &Config, matcher: &Arc<Matcher>) -> Option<TreeNode> {
 
         let is_dir = meta.is_dir();
         let size = effective_size(&meta);
-        let modified = if !is_dir && cfg.show_dates {
-            meta.modified().ok()
+        let modified_ago = if cfg.show_dates {
+            format_ago(meta.modified().ok(), now)
         } else {
             None
         };
@@ -132,12 +132,12 @@ pub fn crawl(cfg: &Config, matcher: &Arc<Matcher>) -> Option<TreeNode> {
             path.to_path_buf(),
             is_dir,
             size,
-            modified,
+            modified_ago,
             cfg,
         );
     }
 
-    Some(root_node)
+    Ok(Some(root_node))
 }
 
 fn insert_into_tree(
@@ -146,7 +146,7 @@ fn insert_into_tree(
     full_path: PathBuf,
     is_dir: bool,
     size: u64,
-    modified: Option<SystemTime>,
+    mut modified_ago: Option<String>,
     cfg: &Config,
 ) {
     let mut current = root;
@@ -155,15 +155,19 @@ fn insert_into_tree(
     while let Some(comp) = components.next() {
         let is_last = components.peek().is_none();
         let comp_os = comp.as_os_str();
+        let name = comp_os.to_string_lossy().into_owned();
 
         if is_last {
-            let name = comp_os.to_string_lossy().into_owned();
             if is_dir {
-                if !current.index.contains_key(&name) {
+                if let Some(&idx) = current.index.get(&name) {
+                    if modified_ago.is_some() {
+                        current.children[idx].modified_ago = modified_ago.take();
+                    }
+                } else {
                     let idx = current.children.len();
-                    current
-                        .children
-                        .push(TreeNode::new_dir(name.clone(), full_path.clone()));
+                    let mut dir = TreeNode::new_dir(name.clone(), full_path.clone());
+                    dir.modified_ago = modified_ago.take();
+                    current.children.push(dir);
                     current.index.insert(name, idx);
                 }
             } else {
@@ -171,15 +175,10 @@ fn insert_into_tree(
                 if cfg.show_loc {
                     f.line_count = crate::filter::count_file_lines(&full_path, size);
                 }
-                if let Some(mtime) = modified {
-                    if let Ok(d) = SystemTime::now().duration_since(mtime) {
-                        f.modified_ago = Some(format_ago(d));
-                    }
-                }
+                f.modified_ago = modified_ago.take();
                 current.children.push(f);
             }
         } else {
-            let name = comp_os.to_string_lossy().into_owned();
             let next_idx = match current.index.get(&name) {
                 Some(&idx) => idx,
                 None => {
@@ -195,15 +194,27 @@ fn insert_into_tree(
     }
 }
 
-fn format_ago(d: Duration) -> String {
+fn format_ago(modified: Option<SystemTime>, now: SystemTime) -> Option<String> {
+    let modified = modified?;
+    match now.duration_since(modified) {
+        Ok(d) => Some(format!("{} ago", format_span(d))),
+        Err(e) => Some(format!("in {}", format_span(e.duration()))),
+    }
+}
+
+fn format_span(d: Duration) -> String {
     let s = d.as_secs();
     if s < 60 {
-        format!("{}s ago", s)
+        format!("{}s", s)
     } else if s < 3600 {
-        format!("{}m ago", s / 60)
-    } else if s < 86400 {
-        format!("{}h ago", s / 3600)
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        format!("{}h", s / 3600)
+    } else if s < 86_400 * 30 {
+        format!("{}d", s / 86_400)
+    } else if s < 86_400 * 365 {
+        format!("{}mo", s / (86_400 * 30))
     } else {
-        format!("{}d ago", s / 86400)
+        format!("{}y", s / (86_400 * 365))
     }
 }

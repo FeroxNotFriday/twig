@@ -11,7 +11,7 @@ use std::time::SystemTime;
 #[derive(Clone, Debug)]
 pub enum CompiledKind {
     Size(Sign, u64),
-    Time(Sign, i64),
+    Time(Sign, i128),
     Lines(Sign, usize),
     Chars(Sign, usize),
     Ext(Vec<String>),
@@ -28,35 +28,55 @@ pub enum CompiledExpr {
     Leaf(CompiledKind),
 }
 
-fn compile(expr: &Expr) -> CompiledExpr {
-    match expr {
-        Expr::And(items) => CompiledExpr::And(items.iter().map(compile).collect()),
-        Expr::Or(items) => CompiledExpr::Or(items.iter().map(compile).collect()),
-        Expr::Not(inner) => CompiledExpr::Not(Box::new(compile(inner))),
-        Expr::Leaf(leaf) => CompiledExpr::Leaf(compile_leaf(leaf)),
+fn compile(expr: &Expr) -> Result<CompiledExpr, String> {
+    Ok(match expr {
+        Expr::And(items) => CompiledExpr::And(
+            items
+                .iter()
+                .map(compile)
+                .collect::<Result<Vec<_>, String>>()?,
+        ),
+        Expr::Or(items) => CompiledExpr::Or(
+            items
+                .iter()
+                .map(compile)
+                .collect::<Result<Vec<_>, String>>()?,
+        ),
+        Expr::Not(inner) => CompiledExpr::Not(Box::new(compile(inner)?)),
+        Expr::Leaf(leaf) => CompiledExpr::Leaf(compile_leaf(leaf)?),
+    })
+}
+
+fn normalize_separators(s: &str) -> String {
+    if s.contains('\\') {
+        s.replace('\\', "/")
+    } else {
+        s.to_string()
     }
 }
 
-fn compile_leaf(leaf: &Leaf) -> CompiledKind {
-    match leaf {
+fn compile_leaf(leaf: &Leaf) -> Result<CompiledKind, String> {
+    Ok(match leaf {
         Leaf::Size(s, v) => CompiledKind::Size(*s, *v),
         Leaf::Time(s, v) => CompiledKind::Time(*s, *v),
         Leaf::Lines(s, v) => CompiledKind::Lines(*s, *v),
         Leaf::Chars(s, v) => CompiledKind::Chars(*s, *v),
         Leaf::Ext(list) => CompiledKind::Ext(list.iter().map(|s| s.to_ascii_lowercase()).collect()),
         Leaf::Glob(pattern) => {
-            let norm = pattern.replace('\\', "/");
-            match GlobBuilder::new(&norm).literal_separator(false).build() {
-                Ok(g) => CompiledKind::Glob(g.compile_matcher()),
-                Err(_) => CompiledKind::Substring(pattern.clone()),
-            }
+            let norm = normalize_separators(pattern);
+            let glob = GlobBuilder::new(&norm)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| format!("invalid glob '{}': {}", pattern, e))?;
+            CompiledKind::Glob(glob.compile_matcher())
         }
-        Leaf::Regex(pattern) => match Regex::new(pattern) {
-            Ok(r) => CompiledKind::Regex(r),
-            Err(_) => CompiledKind::Substring(pattern.clone()),
-        },
-        Leaf::Substring(s) => CompiledKind::Substring(s.clone()),
-    }
+        Leaf::Regex(pattern) => {
+            let re =
+                Regex::new(pattern).map_err(|e| format!("invalid regex '/{}/': {}", pattern, e))?;
+            CompiledKind::Regex(re)
+        }
+        Leaf::Substring(s) => CompiledKind::Substring(normalize_separators(s)),
+    })
 }
 
 fn expr_needs_rel(e: &CompiledExpr) -> bool {
@@ -76,17 +96,16 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    pub fn new(cfg: &Config) -> Self {
-        let expr = cfg
-            .expr
-            .as_ref()
-            .map(compile)
-            .unwrap_or(CompiledExpr::And(Vec::new()));
+    pub fn new(cfg: &Config) -> Result<Self, String> {
+        let expr = match cfg.expr.as_ref() {
+            Some(e) => compile(e)?,
+            None => CompiledExpr::And(Vec::new()),
+        };
         let needs_rel_path = expr_needs_rel(&expr);
-        Self {
+        Ok(Self {
             expr,
             needs_rel_path,
-        }
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -122,7 +141,15 @@ impl Matcher {
             is_dir,
             now,
         };
-        !matches!(evaluate(&self.expr, &ctx), Some(false))
+        let result = evaluate(&self.expr, &ctx);
+        if is_dir {
+            // Directories are transparent: only an explicit `false` prunes them.
+            !matches!(result, Some(false))
+        } else {
+            // Files must actually satisfy the expression; `None` means
+            // "cannot be measured" (binary file, unreadable metadata, ...).
+            matches!(result, Some(true))
+        }
     }
 }
 
@@ -137,10 +164,12 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn age_secs(&self) -> Option<i64> {
+    fn age_nanos(&self) -> Option<i128> {
         let modified = self.meta.modified().ok()?;
-        let dur = self.now.duration_since(modified).ok()?;
-        Some(dur.as_secs() as i64)
+        Some(match self.now.duration_since(modified) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        })
     }
 }
 
@@ -200,23 +229,23 @@ fn eval_leaf(leaf: &CompiledKind, ctx: &Ctx) -> Option<bool> {
                 Sign::Exact => ctx.size == *target,
             })
         }
-        CompiledKind::Time(sign, secs) => {
+        CompiledKind::Time(sign, target) => {
             if ctx.is_dir {
                 return None;
             }
-            let age = ctx.age_secs()?;
+            let age = ctx.age_nanos()?;
             Some(match sign {
-                Sign::Greater => age > *secs,
-                Sign::Less => age < *secs,
-                Sign::AtLeast => age >= *secs,
-                Sign::Exact => age == *secs,
+                Sign::Greater => age > *target,
+                Sign::Less => age < *target,
+                Sign::AtLeast => age >= *target,
+                Sign::Exact => age == *target,
             })
         }
         CompiledKind::Lines(sign, target) => {
             if ctx.is_dir {
                 return None;
             }
-            let n = count_file_lines(ctx.path, ctx.size).unwrap_or(0);
+            let n = count_file_lines(ctx.path, ctx.size)?;
             Some(match sign {
                 Sign::Greater => n > *target,
                 Sign::Less => n < *target,
@@ -228,7 +257,7 @@ fn eval_leaf(leaf: &CompiledKind, ctx: &Ctx) -> Option<bool> {
             if ctx.is_dir {
                 return None;
             }
-            let n = count_file_chars(ctx.path, ctx.size).unwrap_or(0);
+            let n = count_file_chars(ctx.path, ctx.size)?;
             Some(match sign {
                 Sign::Greater => n > *target,
                 Sign::Less => n < *target,
@@ -249,7 +278,13 @@ fn eval_leaf(leaf: &CompiledKind, ctx: &Ctx) -> Option<bool> {
                 let t_no_dot = t.strip_prefix('.').unwrap_or(t);
                 fname_no_dot.eq_ignore_ascii_case(t_no_dot)
             });
-            if matched_ext || matched_name {
+            let matched_stem = ctx
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| list.iter().any(|t| t.eq_ignore_ascii_case(s)))
+                .unwrap_or(false);
+            if matched_ext || matched_name || matched_stem {
                 return Some(true);
             }
             if ctx.is_dir {
@@ -292,9 +327,11 @@ fn eval_leaf(leaf: &CompiledKind, ctx: &Ctx) -> Option<bool> {
 
 const BINARY_EXT: &[&str] = &[
     "exe", "dll", "so", "dylib", "a", "lib", "rlib", "rmeta", "obj", "o", "pdb", "d", "bin", "png",
-    "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tiff", "zip", "tar", "gz", "7z", "rar", "bz2",
-    "xz", "zst", "mp3", "mp4", "wav", "flac", "avi", "mkv", "mov", "webm", "pdf", "doc", "docx",
-    "xls", "xlsx", "ppt", "pptx", "iso", "dat", "db", "sqlite", "ttf", "otf", "woff", "woff2",
+    "jpg", "jpeg", "gif", "bmp", "ico", "webp", "tiff", "tif", "avif", "heic", "zip", "tar", "gz",
+    "7z", "rar", "bz2", "xz", "zst", "mp3", "mp4", "wav", "flac", "avi", "mkv", "mov", "webm",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "iso", "dat", "db", "sqlite", "ttf", "otf",
+    "woff", "woff2", "wasm", "class", "pyc", "pyo", "jar", "war", "apk", "dmg", "msi", "cab",
+    "deb", "rpm", "psd", "swf",
 ];
 
 fn is_binary_ext(path: &Path) -> bool {
@@ -314,10 +351,17 @@ pub fn count_file_lines(path: &Path, size: u64) -> Option<usize> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 16384];
     let mut count = 0;
+    let mut first = true;
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => count += memchr_iter(b'\n', &buf[..n]).count(),
+            Ok(n) => {
+                if first && buf[..n].contains(&0) {
+                    return None;
+                }
+                first = false;
+                count += memchr_iter(b'\n', &buf[..n]).count();
+            }
             Err(_) => return None,
         }
     }
@@ -331,10 +375,17 @@ pub fn count_file_chars(path: &Path, size: u64) -> Option<usize> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 16384];
     let mut count = 0;
+    let mut first = true;
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => count += buf[..n].iter().filter(|&&b| b & 0xC0 != 0x80).count(),
+            Ok(n) => {
+                if first && buf[..n].contains(&0) {
+                    return None;
+                }
+                first = false;
+                count += buf[..n].iter().filter(|&&b| b & 0xC0 != 0x80).count();
+            }
             Err(_) => return None,
         }
     }

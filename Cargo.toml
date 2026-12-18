@@ -1,13 +1,13 @@
 [package]
 name = "twig"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 globset = "0.4"
 regex = "1.10"
-chrono = "0.4"
 humansize = "2.1"
 ignore = "0.4"
 serde = { version = "1.0", features = ["derive"] }

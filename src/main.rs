@@ -1,14 +1,19 @@
-#![allow(clippy::collapsible_if)]
-
 use clap::Parser;
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use twig::model::*;
 use twig::parse;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const BOOL_SHORT: &[char] = &['s', 'z', 'l', 't', 'c', 'a', 'D', 'x', 'j', 'r', 'h', 'V'];
+const VALUE_SHORT: &[char] = &['d', 'n'];
+const LONG_FLAGS: &[&str] = &["--gitignore", "--help", "--version"];
+const LONG_VALUES: &[&str] = &["--depth", "--limit"];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -17,13 +22,22 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     about = "Fast, modern directory tree with a filter expression language."
 )]
 pub struct Cli {
-    #[arg(value_name = "EXPR", help = "Path and/or filter expression", allow_hyphen_values = true)]
+    #[arg(
+        value_name = "EXPR",
+        help = "Path and/or filter expression",
+        allow_hyphen_values = true
+    )]
     pub args: Vec<String>,
 
-    #[arg(short = 'd', value_name = "N", help = "Max tree depth")]
+    #[arg(short = 'd', long = "depth", value_name = "N", help = "Max tree depth")]
     pub depth: Option<usize>,
 
-    #[arg(short = 'n', value_name = "N", help = "Max files per directory")]
+    #[arg(
+        short = 'n',
+        long = "limit",
+        value_name = "N",
+        help = "Max files per directory"
+    )]
     pub limit: Option<usize>,
 
     #[arg(long = "gitignore", help = "Respect .gitignore")]
@@ -60,14 +74,11 @@ pub struct Cli {
     pub raw: bool,
 }
 
-fn preprocess_args(raw: Vec<String>) -> Vec<String> {
-    const BOOL_SHORT: &[char] = &['s', 'z', 'l', 't', 'c', 'a', 'D', 'x', 'j', 'r', 'h', 'V'];
-    const LONG_FLAGS: &[&str] = &["--gitignore", "--help", "--version"];
-    const SHORT_WITH_VALUE: &[&str] = &["-d", "-n"];
-
+fn preprocess_args(raw: Vec<String>) -> Result<Vec<String>, String> {
     let mut flags: Vec<String> = Vec::with_capacity(raw.len());
     let mut positionals: Vec<String> = Vec::new();
     let mut after_dd = false;
+    let mut used_dd = false;
     let mut seen_bool: HashSet<char> = HashSet::new();
     let mut with_value: Vec<(String, String)> = Vec::new();
 
@@ -83,31 +94,76 @@ fn preprocess_args(raw: Vec<String>) -> Vec<String> {
         }
         if arg == "--" {
             after_dd = true;
+            used_dd = true;
             continue;
         }
-        if LONG_FLAGS.contains(&arg.as_str()) {
-            if !flags.iter().any(|f| f == &arg) {
-                flags.push(arg);
+        if arg.starts_with("--") {
+            let (name, inline_val): (&str, Option<String>) = match arg.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (arg.as_str(), None),
+            };
+            if LONG_FLAGS.contains(&name) {
+                if inline_val.is_some() {
+                    return Err(format!("option '{}' does not take a value", name));
+                }
+                if !flags.iter().any(|f| f == name) {
+                    flags.push(name.to_string());
+                }
+                continue;
             }
-            continue;
+            if LONG_VALUES.contains(&name) {
+                let val = match inline_val {
+                    Some(v) => v,
+                    None => iter
+                        .next()
+                        .ok_or_else(|| format!("option '{}' requires a value", name))?,
+                };
+                with_value.retain(|(k, _)| k != name);
+                with_value.push((name.to_string(), val));
+                continue;
+            }
+            return Err(format!("unknown option '{}'", name));
         }
-        if SHORT_WITH_VALUE.contains(&arg.as_str()) {
-            let val = iter.next().unwrap_or_default();
-            with_value.retain(|(k, _)| k != &arg);
-            with_value.push((arg, val));
-            continue;
-        }
-        let is_short_bool = arg.len() >= 2
-            && arg.starts_with('-')
-            && !arg.starts_with("--")
-            && arg[1..].chars().all(|c| BOOL_SHORT.contains(&c));
-        if is_short_bool {
-            for c in arg[1..].chars() {
-                if seen_bool.insert(c) {
-                    flags.push(format!("-{}", c));
+        if arg.len() >= 2 && arg.starts_with('-') {
+            let bytes = arg.as_bytes();
+            // Negative quantities like "-1d" or "-500ms" are filters, not flags.
+            if bytes[1].is_ascii_digit() || bytes[1] == b'.' {
+                positionals.push(arg);
+                continue;
+            }
+            let body = &arg[1..];
+            let chars: Vec<char> = body.chars().collect();
+            let mut idx = 0;
+            let mut valid = true;
+            while idx < chars.len() {
+                let c = chars[idx];
+                if BOOL_SHORT.contains(&c) {
+                    if seen_bool.insert(c) {
+                        flags.push(format!("-{}", c));
+                    }
+                    idx += 1;
+                } else if VALUE_SHORT.contains(&c) {
+                    let rest: String = chars[idx + 1..].iter().collect();
+                    let rest = rest.strip_prefix('=').unwrap_or(&rest).to_string();
+                    let val = if rest.is_empty() {
+                        iter.next()
+                            .ok_or_else(|| format!("option '-{}' requires a value", c))?
+                    } else {
+                        rest
+                    };
+                    let key = format!("-{}", c);
+                    with_value.retain(|(k, _)| k != &key);
+                    with_value.push((key, val));
+                    idx = chars.len();
+                } else {
+                    valid = false;
+                    break;
                 }
             }
-            continue;
+            if valid {
+                continue;
+            }
+            return Err(format!("unknown option '{}'", arg));
         }
         positionals.push(arg);
     }
@@ -116,8 +172,11 @@ fn preprocess_args(raw: Vec<String>) -> Vec<String> {
         flags.push(k);
         flags.push(v);
     }
+    if used_dd {
+        flags.push("--".to_string());
+    }
     flags.extend(positionals);
-    flags
+    Ok(flags)
 }
 
 fn resolve_path(s: &str) -> Option<PathBuf> {
@@ -133,23 +192,74 @@ fn resolve_path(s: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if s.starts_with('/') && !s.starts_with("//") && s.len() > 1 {
-            let alt = s.trim_start_matches('/');
-            let alt_no_trailing = alt.trim_end_matches('/');
-            if !alt_no_trailing.is_empty() {
-                if Path::new(alt_no_trailing).exists() {
-                    return Some(PathBuf::from(alt_no_trailing));
-                }
-                if Path::new(alt).exists() {
-                    return Some(PathBuf::from(alt_no_trailing));
-                }
+            let alt = s.trim_start_matches('/').trim_end_matches('/');
+            if !alt.is_empty() && Path::new(alt).exists() {
+                return Some(PathBuf::from(alt));
             }
         }
     }
     None
 }
 
-fn main() {
-    let cli = Cli::parse_from(preprocess_args(std::env::args().collect()));
+fn looks_like_path(s: &str) -> bool {
+    s == "."
+        || s == ".."
+        || s.contains('/')
+        || s.contains('\\')
+        || (s.len() >= 2 && s.as_bytes()[1] == b':')
+}
+
+fn looks_like_filter(s: &str) -> bool {
+    s.starts_with('%')
+        || s.starts_with('$')
+        || s.contains('*')
+        || s.contains('?')
+        || (s.contains('[') && s.contains(']'))
+        || (s.len() > 2 && s.starts_with('/') && s.ends_with('/'))
+}
+
+fn has_raw_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "-r"
+            || (a.len() > 2
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.contains('r')
+                && a[1..].chars().all(|c| BOOL_SHORT.contains(&c)))
+    })
+}
+
+fn print_error(msg: &str, raw: bool) {
+    let color = !raw && std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
+    if color {
+        eprintln!("\x1b[1;31mtwig error:\x1b[0m {}", msg);
+    } else {
+        eprintln!("twig error: {}", msg);
+    }
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let raw_hint = has_raw_flag(&raw_args);
+
+    let cli = match preprocess_args(raw_args) {
+        Ok(args) => match Cli::try_parse_from(args) {
+            Ok(cli) => cli,
+            Err(e) => {
+                let code = if e.use_stderr() { 2u8 } else { 0u8 };
+                let _ = e.print();
+                return ExitCode::from(code);
+            }
+        },
+        Err(msg) => {
+            print_error(&msg, raw_hint);
+            return ExitCode::from(2);
+        }
+    };
+
+    let raw = cli.raw;
 
     let mut config = Config {
         respect_gitignore: cli.respect_gitignore,
@@ -162,7 +272,7 @@ fn main() {
         dirs_only: cli.dirs_only,
         same_fs: cli.same_fs,
         json: cli.json,
-        raw: cli.raw,
+        raw,
         depth: cli.depth,
         limit: cli.limit,
         ..Default::default()
@@ -170,35 +280,69 @@ fn main() {
 
     let mut target_path: Option<PathBuf> = None;
     let mut filter_tokens: Vec<String> = Vec::new();
-    let mut path_slot_used = false;
+    let mut missing_path: Option<String> = None;
 
-    for raw in &cli.args {
-        let s = raw.trim();
+    for raw_arg in &cli.args {
+        let s = raw_arg.trim();
         if s.is_empty() {
             continue;
         }
-        if !path_slot_used {
+        if target_path.is_none() {
             if let Some(p) = resolve_path(s) {
                 target_path = Some(p);
-                path_slot_used = true;
                 continue;
             }
+            if looks_like_path(s) && !looks_like_filter(s) && missing_path.is_none() {
+                missing_path = Some(s.to_string());
+            }
         }
-        path_slot_used = true;
         filter_tokens.push(s.to_string());
     }
 
+    config.path = match target_path {
+        Some(p) => p,
+        None => match missing_path {
+            Some(miss) => {
+                print_error(&format!("path '{}' not found or inaccessible", miss), raw);
+                return ExitCode::from(1);
+            }
+            None => PathBuf::from("."),
+        },
+    };
+
     match parse::parse_expression(&filter_tokens) {
         Ok(expr) => config.expr = Some(expr),
-        Err(msg) => eprintln!("\x1b[1;33mtwig warning:\x1b[0m {msg} (ignored)"),
+        Err(msg) => {
+            print_error(&msg, raw);
+            return ExitCode::from(2);
+        }
     }
 
-    config.path = target_path.unwrap_or_else(|| PathBuf::from("."));
+    let matcher = match twig::filter::Matcher::new(&config) {
+        Ok(m) => Arc::new(m),
+        Err(msg) => {
+            print_error(&msg, raw);
+            return ExitCode::from(2);
+        }
+    };
 
-    let matcher = Arc::new(twig::filter::Matcher::new(&config));
+    let mut root = match twig::crawler::crawl(&config, &matcher) {
+        Ok(Some(root)) => root,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(msg) => {
+            print_error(&msg, raw);
+            return ExitCode::from(1);
+        }
+    };
 
-    if let Some(mut root) = twig::crawler::crawl(&config, &matcher) {
-        let _ = twig::prune::prune_and_aggregate(&mut root, &config);
-        twig::render::render_tree(&root, &config);
+    twig::prune::prune_and_aggregate(&mut root, &config);
+
+    match twig::render::render_tree(&root, &config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            print_error(&format!("failed to write output: {}", e), raw);
+            ExitCode::from(1)
+        }
     }
 }

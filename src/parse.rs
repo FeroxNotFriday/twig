@@ -9,7 +9,8 @@ pub enum Sign {
 #[derive(Clone, Debug)]
 pub enum Leaf {
     Size(Sign, u64),
-    Time(Sign, i64),
+    /// Threshold in nanoseconds (signed; a negative age means "in the future").
+    Time(Sign, i128),
     Lines(Sign, usize),
     Chars(Sign, usize),
     Ext(Vec<String>),
@@ -43,11 +44,11 @@ enum Token {
 #[derive(Clone, Copy, Debug)]
 enum Unit {
     Bytes,
-    KiB,
-    MiB,
-    GiB,
-    TiB,
-    PiB,
+    Kb,
+    Mb,
+    Gb,
+    Tb,
+    Pb,
     Nanos,
     Micros,
     Millis,
@@ -65,11 +66,11 @@ enum Unit {
 fn unit_from_str(s: &str) -> Option<Unit> {
     Some(match s.to_lowercase().as_str() {
         "b" => Unit::Bytes,
-        "kb" | "k" => Unit::KiB,
-        "mb" => Unit::MiB,
-        "gb" | "g" => Unit::GiB,
-        "tb" | "t" => Unit::TiB,
-        "pb" | "p" => Unit::PiB,
+        "kb" | "k" => Unit::Kb,
+        "mb" => Unit::Mb,
+        "gb" | "g" => Unit::Gb,
+        "tb" | "t" => Unit::Tb,
+        "pb" | "p" => Unit::Pb,
         "ns" => Unit::Nanos,
         "us" | "µs" => Unit::Micros,
         "ms" => Unit::Millis,
@@ -95,7 +96,11 @@ fn is_pure_number(s: &str) -> bool {
 }
 
 fn is_signed_pure_number(s: &str) -> bool {
-    if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
+    if let Some(rest) = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .or_else(|| s.strip_prefix('='))
+    {
         is_pure_number(rest)
     } else {
         false
@@ -155,8 +160,14 @@ fn split_percent_prefix(raw: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(raw.len());
     for s in raw {
         if s.len() > 1 && s.starts_with('%') {
-            out.push("%".to_string());
-            out.push(s[1..].to_string());
+            let mut rest = s.as_str();
+            while let Some(r) = rest.strip_prefix('%') {
+                out.push("%".to_string());
+                rest = r;
+            }
+            if !rest.is_empty() {
+                out.push(rest.to_string());
+            }
         } else {
             out.push(s);
         }
@@ -164,8 +175,8 @@ fn split_percent_prefix(raw: Vec<String>) -> Vec<String> {
     out
 }
 
-fn classify(s: &str) -> Token {
-    match s {
+fn classify(s: &str) -> Result<Token, String> {
+    Ok(match s {
         "+" => Token::Plus,
         "-" => Token::Minus,
         "=" => Token::Eq,
@@ -173,37 +184,68 @@ fn classify(s: &str) -> Token {
         "$" => Token::OrOp,
         "..." | "…" => Token::Dots,
         _ => {
-            if let Some(tok) = try_parse_quantity(s) {
-                return tok;
+            if let Some(tok) = try_parse_quantity(s)? {
+                return Ok(tok);
             }
             Token::Name(s.to_string())
         }
-    }
+    })
 }
 
-fn try_parse_quantity(s: &str) -> Option<Token> {
-    let (sign, rest) = if let Some(r) = s.strip_prefix('+') {
-        (Sign::Greater, r)
+fn try_parse_quantity(s: &str) -> Result<Option<Token>, String> {
+    let (sign, explicit, rest) = if let Some(r) = s.strip_prefix('+') {
+        (Sign::Greater, true, r)
     } else if let Some(r) = s.strip_prefix('-') {
-        (Sign::Less, r)
+        (Sign::Less, true, r)
     } else if let Some(r) = s.strip_prefix('=') {
-        (Sign::Exact, r)
+        (Sign::Exact, true, r)
     } else {
-        (Sign::AtLeast, s)
+        (Sign::AtLeast, false, s)
     };
 
     if rest.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    let idx = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
-    let (num_str, unit_str) = rest.split_at(idx);
+    let idx = rest.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let (num_str, unit_str) = match idx {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
     if num_str.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let value: f64 = num_str.parse().ok()?;
-    let unit = unit_from_str(unit_str)?;
-    Some(Token::Qty(sign, value, unit))
+    let value: f64 = match num_str.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return if explicit {
+                Err(format!("invalid quantity '{}'", s))
+            } else {
+                Ok(None)
+            };
+        }
+    };
+    let unit = if unit_str.is_empty() {
+        // A bare number without a unit is a search term ("100", "2024"), but an
+        // explicitly signed number ("=0", "+10", "-5") is a size in bytes.
+        if explicit {
+            Unit::Bytes
+        } else {
+            return Ok(None);
+        }
+    } else {
+        match unit_from_str(unit_str) {
+            Some(u) => u,
+            None => {
+                return if explicit {
+                    Err(format!("unknown unit '{}' in '{}'", unit_str, s))
+                } else {
+                    Ok(None)
+                };
+            }
+        }
+    };
+    Ok(Some(Token::Qty(sign, value, unit)))
 }
 
 fn resolve_dots(tokens: Vec<Token>) -> Result<Vec<Token>, String> {
@@ -337,51 +379,62 @@ impl Parser {
 }
 
 fn qty_to_leaf(sign: Sign, value: f64, unit: Unit) -> Leaf {
+    const NS: f64 = 1.0;
+    const US: f64 = 1_000.0;
+    const MS: f64 = 1_000_000.0;
+    const SEC: f64 = 1_000_000_000.0;
+    const MIN: f64 = 60.0 * SEC;
+    const HOUR: f64 = 60.0 * MIN;
+    const DAY: f64 = 24.0 * HOUR;
+    const WEEK: f64 = 7.0 * DAY;
+    const MONTH: f64 = 30.0 * DAY;
+    const YEAR: f64 = 365.0 * DAY;
+
+    let v = value.max(0.0);
     match unit {
-        Unit::Bytes => Leaf::Size(sign, value as u64),
-        Unit::KiB => Leaf::Size(sign, (value * 1024.0) as u64),
-        Unit::MiB => Leaf::Size(sign, (value * 1024.0 * 1024.0) as u64),
-        Unit::GiB => Leaf::Size(sign, (value * 1024.0 * 1024.0 * 1024.0) as u64),
-        Unit::TiB => Leaf::Size(sign, (value * 1024f64.powi(4)) as u64),
-        Unit::PiB => Leaf::Size(sign, (value * 1024f64.powi(5)) as u64),
-        Unit::Nanos => Leaf::Time(sign, (value / 1e9).max(0.0) as i64),
-        Unit::Micros => Leaf::Time(sign, (value / 1e6).max(0.0) as i64),
-        Unit::Millis => Leaf::Time(sign, (value / 1e3).max(0.0) as i64),
-        Unit::Secs => Leaf::Time(sign, value.max(0.0) as i64),
-        Unit::Mins => Leaf::Time(sign, (value * 60.0).max(0.0) as i64),
-        Unit::Hours => Leaf::Time(sign, (value * 3600.0).max(0.0) as i64),
-        Unit::Days => Leaf::Time(sign, (value * 86400.0).max(0.0) as i64),
-        Unit::Weeks => Leaf::Time(sign, (value * 604800.0).max(0.0) as i64),
-        Unit::Months => Leaf::Time(sign, (value * 2592000.0).max(0.0) as i64),
-        Unit::Years => Leaf::Time(sign, (value * 31536000.0).max(0.0) as i64),
-        Unit::Lines => Leaf::Lines(sign, value.max(0.0) as usize),
-        Unit::Chars => Leaf::Chars(sign, value.max(0.0) as usize),
+        // Size units are decimal, matching the sizes shown in the output.
+        Unit::Bytes => Leaf::Size(sign, v as u64),
+        Unit::Kb => Leaf::Size(sign, (v * 1e3) as u64),
+        Unit::Mb => Leaf::Size(sign, (v * 1e6) as u64),
+        Unit::Gb => Leaf::Size(sign, (v * 1e9) as u64),
+        Unit::Tb => Leaf::Size(sign, (v * 1e12) as u64),
+        Unit::Pb => Leaf::Size(sign, (v * 1e15) as u64),
+        Unit::Nanos => Leaf::Time(sign, (v * NS) as i128),
+        Unit::Micros => Leaf::Time(sign, (v * US) as i128),
+        Unit::Millis => Leaf::Time(sign, (v * MS) as i128),
+        Unit::Secs => Leaf::Time(sign, (v * SEC) as i128),
+        Unit::Mins => Leaf::Time(sign, (v * MIN) as i128),
+        Unit::Hours => Leaf::Time(sign, (v * HOUR) as i128),
+        Unit::Days => Leaf::Time(sign, (v * DAY) as i128),
+        Unit::Weeks => Leaf::Time(sign, (v * WEEK) as i128),
+        Unit::Months => Leaf::Time(sign, (v * MONTH) as i128),
+        Unit::Years => Leaf::Time(sign, (v * YEAR) as i128),
+        Unit::Lines => Leaf::Lines(sign, v as usize),
+        Unit::Chars => Leaf::Chars(sign, v as usize),
     }
 }
 
 fn name_to_leaf(s: &str) -> Leaf {
     let s = s.trim();
 
-    if s.len() > 2 && s.starts_with('/') && s.ends_with('/') {
-        return Leaf::Regex(s[1..s.len() - 1].to_string());
+    // Strip leading "./" or ".\" before any classification so "./*.rs" and
+    // "./target" behave like "*.rs" and "target".
+    let mut cur = s;
+    while let Some(r) = cur.strip_prefix("./").or_else(|| cur.strip_prefix(".\\")) {
+        cur = r;
     }
 
-    if s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']')) {
-        return Leaf::Glob(s.to_string());
-    }
-
-    let stripped = if let Some(r) = s.strip_prefix("./") {
-        r
-    } else if let Some(r) = s.strip_prefix(".\\") {
-        r
-    } else {
-        s
-    };
-
-    let stripped = stripped.trim_end_matches(['/', '\\']);
-
+    let stripped = cur.trim_end_matches(['/', '\\']);
     if stripped.is_empty() {
         return Leaf::Substring(s.to_string());
+    }
+
+    if cur.len() > 2 && cur.starts_with('/') && cur.ends_with('/') {
+        return Leaf::Regex(cur[1..cur.len() - 1].to_string());
+    }
+
+    if cur.contains('*') || cur.contains('?') || (cur.contains('[') && cur.contains(']')) {
+        return Leaf::Glob(cur.to_string());
     }
 
     let looks_like_ext = stripped.starts_with('.')
@@ -400,7 +453,8 @@ fn name_to_leaf(s: &str) -> Leaf {
             .map(|x| x.trim().trim_start_matches('.').to_lowercase())
             .filter(|x| {
                 !x.is_empty()
-                    && x.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    && x.chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
             })
             .collect();
         if !exts.is_empty() {
@@ -426,7 +480,10 @@ pub fn parse_expression(raw: &[String]) -> Result<Expr, String> {
     }
     let norm = normalize(raw);
     let norm = split_percent_prefix(norm);
-    let raw_tokens: Vec<Token> = norm.iter().map(|s| classify(s)).collect();
+    let raw_tokens: Vec<Token> = norm
+        .iter()
+        .map(|s| classify(s))
+        .collect::<Result<Vec<_>, String>>()?;
     let tokens = resolve_dots(raw_tokens)?;
     let mut parser = Parser { tokens, pos: 0 };
     let expr = parser.parse_or()?;
@@ -434,4 +491,99 @@ pub fn parse_expression(raw: &[String]) -> Result<Expr, String> {
         return Err("unexpected tokens after expression".into());
     }
     Ok(expr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(tokens: &[&str]) -> Result<Expr, String> {
+        let v: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+        parse_expression(&v)
+    }
+
+    fn single(t: &str) -> Leaf {
+        match parse(&[t]) {
+            Ok(Expr::Leaf(l)) => l,
+            other => panic!("expected a single leaf, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn exact_zero_is_a_size() {
+        assert!(matches!(single("=0"), Leaf::Size(Sign::Exact, 0)));
+        assert!(matches!(
+            parse(&["=", "0"]).unwrap(),
+            Expr::Leaf(Leaf::Size(Sign::Exact, 0))
+        ));
+    }
+
+    #[test]
+    fn signed_number_without_unit_is_bytes() {
+        assert!(matches!(single("+10"), Leaf::Size(Sign::Greater, 10)));
+        assert!(matches!(single("-5"), Leaf::Size(Sign::Less, 5)));
+    }
+
+    #[test]
+    fn bare_number_is_a_search_term() {
+        assert!(matches!(single("100"), Leaf::Substring(s) if s == "100"));
+        assert!(matches!(single("2024-01-01"), Leaf::Substring(_)));
+    }
+
+    #[test]
+    fn decimal_size_units() {
+        assert!(matches!(
+            single("+10mb"),
+            Leaf::Size(Sign::Greater, 10_000_000)
+        ));
+        assert!(matches!(single("+1kb"), Leaf::Size(Sign::Greater, 1_000)));
+        assert!(matches!(
+            parse(&["+", "1", "kb"]).unwrap(),
+            Expr::Leaf(Leaf::Size(Sign::Greater, 1_000))
+        ));
+        assert!(matches!(
+            parse(&["=", "10", "mb"]).unwrap(),
+            Expr::Leaf(Leaf::Size(Sign::Exact, 10_000_000))
+        ));
+    }
+
+    #[test]
+    fn subsecond_time_is_preserved() {
+        assert!(matches!(
+            single("-500ms"),
+            Leaf::Time(Sign::Less, 500_000_000)
+        ));
+        assert!(matches!(
+            single("-1d"),
+            Leaf::Time(Sign::Less, 86_400_000_000_000)
+        ));
+    }
+
+    #[test]
+    fn repeated_percent_prefix_matches_separate_tokens() {
+        let a = format!("{:?}", parse(&["%%target"]).unwrap());
+        let b = format!("{:?}", parse(&["%", "%target"]).unwrap());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn dot_slash_is_stripped_before_classification() {
+        assert!(matches!(single("./*.rs"), Leaf::Glob(g) if g == "*.rs"));
+        assert!(matches!(single(".\\*.rs"), Leaf::Glob(g) if g == "*.rs"));
+    }
+
+    #[test]
+    fn bare_word_is_extension_or_stem() {
+        match single("Cargo") {
+            Leaf::Ext(v) => assert_eq!(v, vec!["cargo".to_string()]),
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(matches!(single("main.rs"), Leaf::Substring(s) if s == "main.rs"));
+    }
+
+    #[test]
+    fn invalid_signed_unit_is_an_error() {
+        assert!(parse(&["+10xb"]).is_err());
+        assert!(parse(&["+10.5.5mb"]).is_err());
+    }
 }

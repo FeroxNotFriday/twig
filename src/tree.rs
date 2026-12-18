@@ -28,7 +28,7 @@ impl TreeNode {
             total_size: size,
             line_count: None,
             modified_ago: None,
-            file_count: 0,
+            file_count: 1,
             dir_count: 0,
             children: Vec::new(),
             index: HashMap::new(),

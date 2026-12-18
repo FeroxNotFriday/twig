@@ -1,5 +1,3 @@
-#![allow(clippy::collapsible_if)]
-
 pub mod crawler;
 pub mod filter;
 pub mod model;

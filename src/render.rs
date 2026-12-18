@@ -1,46 +1,86 @@
 use crate::model::Config;
 use crate::tree::TreeNode;
 use humansize::{DECIMAL, format_size};
-use std::io::{self, BufWriter, Write};
+use std::collections::HashMap;
+use std::io::{self, BufWriter, IsTerminal, Write};
 
-pub fn render_tree(root: &TreeNode, cfg: &Config) {
+pub fn render_tree(root: &TreeNode, cfg: &Config) -> io::Result<()> {
     let stdout = io::stdout();
+    let raw = cfg.raw || std::env::var_os("NO_COLOR").is_some() || !stdout.is_terminal();
     let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
     if cfg.json {
-        let _ = serde_json::to_writer_pretty(&mut writer, root);
-        let _ = writeln!(writer);
-        let _ = writer.flush();
-        return;
+        let view = json_view(root, cfg);
+        serde_json::to_writer_pretty(&mut writer, &view).map_err(io::Error::other)?;
+        writeln!(writer)?;
+        writer.flush()?;
+        return Ok(());
     }
 
-    let raw = cfg.raw;
     let root_metas = collect_metas(root, cfg);
 
     if raw {
-        let _ = write!(writer, "{}", root.name);
+        write!(writer, "{}", root.name)?;
     } else if root.is_dir {
-        let _ = write!(writer, "\x1b[1;34m{}\x1b[0m", root.name);
+        write!(writer, "\x1b[1;34m{}\x1b[0m", root.name)?;
     } else {
-        let _ = write!(writer, "\x1b[0m{}\x1b[0m", root.name);
+        write!(writer, "\x1b[0m{}\x1b[0m", root.name)?;
     }
-    write_metadata(&root_metas, raw, &mut writer);
-    let _ = writeln!(writer);
+    write_metadata(&root_metas, raw, &mut writer)?;
+    writeln!(writer)?;
 
-    render_children(&root.children, "", cfg, &mut writer);
+    render_children(&root.children, "", cfg, raw, &mut writer)?;
 
     let summary = format!(
-        "[✓] {} files, {} directories | {}",
+        "[✓] {} {}, {} {} | {}",
         root.file_count,
+        if root.file_count == 1 {
+            "file"
+        } else {
+            "files"
+        },
         root.dir_count,
+        if root.dir_count == 1 {
+            "directory"
+        } else {
+            "directories"
+        },
         format_size(root.total_size, DECIMAL)
     );
     if raw {
-        let _ = writeln!(writer, "\n{}", summary);
+        writeln!(writer, "\n{}", summary)?;
     } else {
-        let _ = writeln!(writer, "\n\x1b[90m{}\x1b[0m", summary);
+        writeln!(writer, "\n\x1b[90m{}\x1b[0m", summary)?;
     }
-    let _ = writer.flush();
+    writer.flush()
+}
+
+fn json_view(node: &TreeNode, cfg: &Config) -> TreeNode {
+    let mut children = Vec::new();
+    for child in &node.children {
+        if cfg.dirs_only && !child.is_dir {
+            continue;
+        }
+        if let Some(limit) = cfg.limit
+            && children.len() >= limit
+        {
+            break;
+        }
+        children.push(json_view(child, cfg));
+    }
+    TreeNode {
+        name: node.name.clone(),
+        path: node.path.clone(),
+        is_dir: node.is_dir,
+        size: node.size,
+        total_size: node.total_size,
+        line_count: node.line_count,
+        modified_ago: node.modified_ago.clone(),
+        file_count: node.file_count,
+        dir_count: node.dir_count,
+        children,
+        index: HashMap::new(),
+    }
 }
 
 fn collect_metas(node: &TreeNode, cfg: &Config) -> Vec<(String, &'static str)> {
@@ -62,7 +102,12 @@ fn collect_metas(node: &TreeNode, cfg: &Config) -> Vec<(String, &'static str)> {
     }
 
     if let Some(loc) = node.line_count {
-        metas.push((format!("{} lines", loc), "\x1b[35m"));
+        let text = if loc == 1 {
+            "1 line".to_string()
+        } else {
+            format!("{} lines", loc)
+        };
+        metas.push((text, "\x1b[35m"));
     }
 
     if let Some(ref date_str) = node.modified_ago {
@@ -79,40 +124,54 @@ fn collect_metas(node: &TreeNode, cfg: &Config) -> Vec<(String, &'static str)> {
     metas
 }
 
-fn write_metadata<W: Write>(metas: &[(String, &'static str)], raw: bool, writer: &mut W) {
+fn write_metadata<W: Write>(
+    metas: &[(String, &'static str)],
+    raw: bool,
+    writer: &mut W,
+) -> io::Result<()> {
     if metas.is_empty() {
-        return;
+        return Ok(());
     }
     if raw {
-        let _ = write!(writer, " (");
+        write!(writer, " (")?;
         for (i, (text, _)) in metas.iter().enumerate() {
             if i > 0 {
-                let _ = write!(writer, ", ");
+                write!(writer, ", ")?;
             }
-            let _ = write!(writer, "{}", text);
+            write!(writer, "{}", text)?;
         }
-        let _ = write!(writer, ")");
+        write!(writer, ")")?;
     } else {
-        let _ = write!(writer, " \x1b[90m(");
+        write!(writer, " \x1b[90m(")?;
         for (i, (text, color)) in metas.iter().enumerate() {
             if i > 0 {
-                let _ = write!(writer, ", ");
+                write!(writer, ", ")?;
             }
-            let _ = write!(writer, "{}{}\x1b[0m", color, text);
+            write!(writer, "{}{}\x1b[0m", color, text)?;
         }
-        let _ = write!(writer, "\x1b[90m)\x1b[0m");
+        write!(writer, "\x1b[90m)\x1b[0m")?;
     }
+    Ok(())
 }
 
-fn render_children<W: Write>(children: &[TreeNode], prefix: &str, cfg: &Config, writer: &mut W) {
-    let count = children.len();
+fn render_children<W: Write>(
+    children: &[TreeNode],
+    prefix: &str,
+    cfg: &Config,
+    raw: bool,
+    writer: &mut W,
+) -> io::Result<()> {
+    let visible: Vec<&TreeNode> = children
+        .iter()
+        .filter(|c| !cfg.dirs_only || c.is_dir)
+        .collect();
+    let count = visible.len();
     let limit = cfg.limit.unwrap_or(usize::MAX);
     let shown = count.min(limit);
     let has_more = count > limit;
     let total_items = shown + if has_more { 1 } else { 0 };
-    let raw = cfg.raw;
 
-    for (i, child) in children.iter().take(shown).enumerate() {
+    for (i, child) in visible.iter().take(shown).enumerate() {
         let is_last = i == total_items - 1;
         let branch = if is_last { "└── " } else { "├── " };
         let next_prefix = if is_last {
@@ -121,10 +180,10 @@ fn render_children<W: Write>(children: &[TreeNode], prefix: &str, cfg: &Config, 
             format!("{}│   ", prefix)
         };
 
-        format_node_to(child, cfg, prefix, branch, writer);
+        format_node_to(child, cfg, prefix, branch, raw, writer)?;
 
         if child.is_dir && !child.children.is_empty() {
-            render_children(&child.children, &next_prefix, cfg, writer);
+            render_children(&child.children, &next_prefix, cfg, raw, writer)?;
         }
     }
 
@@ -132,19 +191,20 @@ fn render_children<W: Write>(children: &[TreeNode], prefix: &str, cfg: &Config, 
         let remaining = count - shown;
         let plural = if remaining == 1 { "item" } else { "items" };
         if raw {
-            let _ = writeln!(
+            writeln!(
                 writer,
                 "{}└── ... (and {} more {})",
                 prefix, remaining, plural
-            );
+            )?;
         } else {
-            let _ = writeln!(
+            writeln!(
                 writer,
                 "{}\x1b[90m└── ... (and {} more {})\x1b[0m",
                 prefix, remaining, plural
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 fn format_node_to<W: Write>(
@@ -152,25 +212,26 @@ fn format_node_to<W: Write>(
     cfg: &Config,
     prefix: &str,
     branch: &str,
+    raw: bool,
     writer: &mut W,
-) {
-    let raw = cfg.raw;
-    let _ = write!(writer, "{}{}", prefix, branch);
+) -> io::Result<()> {
+    write!(writer, "{}{}", prefix, branch)?;
 
     if node.is_dir {
         if raw {
-            let _ = write!(writer, "{}", node.name);
+            write!(writer, "{}", node.name)?;
         } else {
-            let _ = write!(writer, "\x1b[1;36m{}\x1b[0m", node.name);
+            write!(writer, "\x1b[1;36m{}\x1b[0m", node.name)?;
         }
     } else if raw {
-        let _ = write!(writer, "{}", node.name);
+        write!(writer, "{}", node.name)?;
     } else {
-        let _ = write!(writer, "\x1b[0m{}\x1b[0m", node.name);
+        write!(writer, "\x1b[0m{}\x1b[0m", node.name)?;
     }
 
     let metas = collect_metas(node, cfg);
-    write_metadata(&metas, raw, writer);
+    write_metadata(&metas, raw, writer)?;
 
-    let _ = writeln!(writer);
+    writeln!(writer)?;
+    Ok(())
 }
